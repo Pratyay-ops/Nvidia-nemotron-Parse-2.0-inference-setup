@@ -1,7 +1,7 @@
-# Nemotron Parse 2.0 document intelligence on a GB10 box
+# Nemotron Parse document intelligence on a GB10 box
 
-[NVIDIA Nemotron Parse 2.0](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0), a sub-1B document-parsing
-model, served as an **Azure AI Document Intelligence-compatible API** on one NVIDIA GB10 machine (DGX Spark class;
+[NVIDIA Nemotron Parse 2.0](https://huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0) and
+[Nemotron 3.5 Parse](https://huggingface.co/nvidia/Nemotron-3.5-Parse), sub-1B document-parsing models, served as an **Azure AI Document Intelligence-compatible API** on one NVIDIA GB10 machine (DGX Spark class;
 this repo runs on an MSI EdgeXpert). Existing Azure clients, including Microsoft's own SDK, work unchanged: point
 them at this endpoint and give them a key.
 
@@ -13,7 +13,8 @@ them at this endpoint and give them a key.
   order. See [Capabilities](#capabilities).
 - **24-hour lifecycle:** the model unloads after 24 hours with no requests and frees all its memory. The next
   request waits for the restart (~20 s warm) and still gets its `202` immediately.
-- **Secured:** per-client keys, an Azure-path allowlist, rate limits, no internet route for the model, and public
+- **Choose the model:** per request (Azure `modelId`) or per deployment (the default behind `prebuilt-layout`).
+- **Secured:** Azure-style keys (Key 1 and Key 2 per client), an Azure-path allowlist, rate limits, no internet route for the model, and public
   HTTPS through Tailscale Funnel.
 
 ```
@@ -45,9 +46,34 @@ scripts/funnel.sh enable           # optional: public https://<node>.<tailnet>.t
 | | |
 |---|---|
 | Endpoint | `https://<node>.<tailnet>.ts.net:8443` (`scripts/funnel.sh url`), or `http://127.0.0.1:8010` on the box |
-| Auth | `Ocp-Apim-Subscription-Key: sk-nparse-…` (what Azure SDKs send), or `Authorization: Bearer sk-nparse-…` |
-| Models | `prebuilt-layout` (text, roles, tables, figures), `prebuilt-read` (text only) |
+| Auth | `Ocp-Apim-Subscription-Key: <KEY 1 or KEY 2>` (what Azure SDKs send), or `Authorization: Bearer <key>` |
+| Models | `prebuilt-layout` / `prebuilt-read` (the default model), `nemotron-parse-2.0`, `nemotron-parse-3.5`. `GET /documentintelligence/documentModels` lists them |
 | API version | `2024-11-30` (Document Intelligence v4.0) |
+
+### Choose a model
+
+| modelId | Model | Output |
+|---|---|---|
+| `prebuilt-layout` | `DEFAULT_PARSE_MODEL` (2.0 unless you change it) | layout: roles, tables, figures |
+| `prebuilt-read` | `DEFAULT_PARSE_MODEL` | text only |
+| `nemotron-parse-2.0` | NVIDIA Nemotron Parse 2.0 (0.9B) | layout |
+| `nemotron-parse-3.5` | NVIDIA Nemotron 3.5 Parse (0.63B, DFlash2 speculative decoding) | layout |
+
+Per request, pass the modelId, e.g. `client.begin_analyze_document("nemotron-parse-3.5", ...)`. Per deployment, set
+`PARSE_MODELS` (which models run) and `DEFAULT_PARSE_MODEL` in `.env`. Each enabled model has its own vLLM process
+and its own 24-hour idle timer, so an unused model unloads independently (~6 GiB each while loaded).
+
+### Keys and endpoint
+
+Like an Azure resource, each client gets **two keys**. Both work, so you can regenerate one while the client uses
+the other, with no downtime:
+
+```bash
+scripts/keys.sh add my-app          # prints Endpoint, KEY 1, KEY 2
+scripts/keys.sh rotate my-app 1     # regenerate KEY 1 (KEY 2 keeps working), then switch the client back
+scripts/keys.sh list                # clients, both keys' creation times and fingerprints
+scripts/keys.sh revoke my-app       # both keys stop working immediately
+```
 
 **Python, with Microsoft's SDK** (`pip install azure-ai-documentintelligence`; full example in
 [examples/azure_sdk_quickstart.py](examples/azure_sdk_quickstart.py)):
@@ -116,15 +142,15 @@ Polygons are in inches for PDFs and in pixels for images, as on Azure.
 Each capability was tested in isolation through Microsoft's SDK, over the public URL, with documents of known
 ground truth (`scripts/capability-test.sh`; details in [docs/CAPABILITIES.md](docs/CAPABILITIES.md)):
 
-| Capability | Result |
-|---|---|
-| OCR (printed text) | **100%** character and word accuracy |
-| Layout detection | **7/7** roles: title, section headings, page header, page footer, footnote, body |
-| Table extraction | 5×4 table, **100%** of cells, header row marked, caption attached |
-| Chart understanding | detected as a chart; **chart-to-table recovered all 5 labels and 5 values** |
-| Handwriting | **100%** on a handwriting-font note and on a real whiteboard photo |
-| Spatial grounding | 6/6 boxes IoU ≥ 0.5 (mean 0.73), box centres within **4.1 px** on average |
-| Reading order | two-column page read **1→6 exactly** (top-to-bottom sorting would give 1,4,2,5,3,6) |
+| Capability | Nemotron Parse 2.0 | Nemotron 3.5 Parse |
+|---|---|---|
+| OCR (printed text) | **100%** character and word accuracy | **100%** |
+| Layout detection | **7/7** roles (title, headings, page header/footer, footnote, body) | **7/7** |
+| Table extraction | 5×4, **100%** of cells, header row, caption attached | same |
+| Chart understanding | chart detected; **chart-to-table: 5/5 labels and values** | same |
+| Handwriting (font note / real whiteboard photo) | **100% / 100%** | 100% / 98.1% (extra space before "!") |
+| Spatial grounding | 6/6 IoU ≥ 0.5, centres within **4.1 px** | 6/6, centres within **2.6 px** |
+| Reading order | two columns read **1→6 exactly** | same |
 
 About 2 s per page; pages of one document run in parallel (8 at a time).
 
@@ -144,8 +170,8 @@ restart-on-request and the restore (~4 min).
 
 ## Security
 
-- **Per-client keys:** `scripts/keys.sh add | rotate | revoke | list`, 256-bit random `sk-nparse-…`. Changes take
-  effect immediately and are verified through the proxy. Keys never reach the service and are never logged.
+- **Per-client keys, Azure style:** KEY 1 and KEY 2 per client (`scripts/keys.sh add | rotate NAME 1|2 | revoke | list`),
+  256-bit random `sk-nparse-…`. Changes take effect immediately and are verified through the proxy. Keys never reach the service and are never logged.
 - **Allowlist:** only the two Azure routes and `/health` are reachable; everything else returns 404.
 - **Limits:** per key (20 req/s, 32 in flight) and per real caller IP (30 req/s, which also throttles key guessing),
   a body-size cap and slow-client timeouts.
@@ -174,7 +200,10 @@ Everything is in `.env` (see [.env.example](.env.example)); apply with `scripts/
 
 | Variable | Default | |
 |---|---|---|
-| `ENGINE_IDLE_HOURS` | `24` | hours without requests before the model unloads |
+| `PARSE_MODELS` | `nemotron-parse-2.0,nemotron-parse-3.5` | models to run (each in its own vLLM process) |
+| `DEFAULT_PARSE_MODEL` | `nemotron-parse-2.0` | the model behind `prebuilt-layout` / `prebuilt-read` |
+| `NP35_SPECULATIVE_TOKENS` | `32` | 3.5's DFlash2 draft length (8, 16, 32; 0 = off) |
+| `ENGINE_IDLE_HOURS` | `24` | hours without requests before a model unloads (per model) |
 | `ENGINE_START_ON_BOOT` | `true` | load the model at start, or only on the first request |
 | `RESULT_TTL_HOURS` | `24` | how long results can be fetched |
 | `BIND_ADDRESS` / `PORT` | `127.0.0.1` / `8010` | local listener; `0.0.0.0` exposes it on the LAN (keys are then the gate) |
@@ -215,7 +244,8 @@ compose.yaml                    docparse (GPU, internal network only) + proxy (l
 .env.example                    every setting, pinned images and model revision
 docker/Dockerfile               service image: the GB10-proven vLLM build + PDF rendering + table post-processing
 docker/app/server.py            Azure-compatible API, job queue, 24 h result retention
-docker/app/engine.py            vLLM lifecycle: start on demand, stop after idle
+docker/app/models.py            model catalog (2.0, 3.5), enabled models, default, Azure modelIds
+docker/app/engine.py            per-model vLLM lifecycle: start on demand, stop after idle
 docker/app/documents.py         PDF/image loading, page selection, Azure page geometry
 docker/app/nemotron.py          model call + NVIDIA's own output parsing (from the pinned model snapshot)
 docker/app/azure.py             Nemotron elements -> Azure analyzeResult

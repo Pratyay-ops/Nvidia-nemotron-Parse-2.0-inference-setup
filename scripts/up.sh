@@ -24,16 +24,19 @@ if ! grep -q '" ops;' "$SECRETS_DIR/nginx/clients.map"; then
   log "created the local 'ops' client key"
 fi
 
-snap="$(snapshot_dir)"
-[[ -e "$snap/model.safetensors" ]] || die "model not found at $snap. Run scripts/download-model.sh"
+for model in $(enabled_models); do
+  snap="$(snapshot_dir "$model")"
+  [[ -e "$snap/model.safetensors" ]] || die "$model not found at $snap. Run scripts/download-model.sh"
+done
 mkdir -p "$VLLM_CACHE_DIR"
 
 # --- Unified-memory check: vLLM takes GPU_MEMORY_UTILIZATION x total memory when the model loads -----------
 if [[ "$(docker inspect -f '{{.State.Running}}' nemotron-docparse 2>/dev/null || true)" != "true" ]]; then
   meminfo() { awk -v k="$1:" '$1 == k {print int($2 / 1048576)}' /proc/meminfo; }  # GiB
-  need=$(awk -v u="$GPU_MEMORY_UTILIZATION" -v t="$(meminfo MemTotal)" 'BEGIN {print int(u * t + 0.999)}')
+  n_models=$(enabled_models | wc -l)
+  need=$(awk -v u="$GPU_MEMORY_UTILIZATION" -v t="$(meminfo MemTotal)" -v n="$n_models" 'BEGIN {print int(n * u * t + 0.999)}')
   avail=$(meminfo MemAvailable)
-  log "memory: available ${avail} GiB; the model needs ${need} GiB while loaded"
+  log "memory: available ${avail} GiB; ${n_models} model(s) need ${need} GiB while loaded"
   (( avail >= need + 4 )) || die "only ${avail} GiB available; lower GPU_MEMORY_UTILIZATION or free memory first"
 fi
 
@@ -74,7 +77,8 @@ done
 log "ready after ${SECONDS}s: $(python3 -I -c 'import json,sys; e=json.loads(sys.argv[1])["engine"]; print("model", e["state"])' "$health")"
 cat <<EOF
 
-  Azure endpoint  : $url     (Document Intelligence v4.0, models prebuilt-layout and prebuilt-read)
+  Azure endpoint  : $url     (Document Intelligence v4.0)
+  Models          : $(enabled_models | paste -sd, ) (default $DEFAULT_PARSE_MODEL behind prebuilt-layout / prebuilt-read)
   Analyze         : POST $url/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=2024-11-30
   Client keys     : scripts/keys.sh add <name>   (send as Ocp-Apim-Subscription-Key)
   Smoke test      : scripts/smoke-test.sh

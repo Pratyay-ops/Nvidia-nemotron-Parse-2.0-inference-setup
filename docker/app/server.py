@@ -3,7 +3,8 @@
   POST /documentintelligence/documentModels/{modelId}:analyze?api-version=...   -> 202 + Operation-Location
   GET  /documentintelligence/documentModels/{modelId}/analyzeResults/{resultId}  -> {status, ..., analyzeResult}
   GET  /health                                                                   -> service + engine state
-Models: prebuilt-layout (text, roles, tables, figures) and prebuilt-read (text only).
+Models: prebuilt-layout (text, roles, tables, figures) and prebuilt-read (text only) use DEFAULT_PARSE_MODEL;
+nemotron-parse-2.0 / nemotron-parse-3.5 pick a model (layout output). GET .../documentModels lists them.
 Body: JSON {"base64Source": "..."} or the raw file bytes. urlSource is refused (the service has no internet
 route, by design). Authentication is done by the nginx proxy in front; this service is internal-only.
 """
@@ -27,10 +28,10 @@ from .azure import build_analyze_result
 from .documents import DocumentError, load_pages, probe
 from .engine import Engine
 from .log import log
-from .nemotron import parse_page
+from .models import CATALOG, DEFAULT, ENABLED, MODEL_IDS
+from .nemotron import load_postprocessing, parse_page
 
 API_VERSION = "2024-11-30"
-MODELS = {"prebuilt-layout", "prebuilt-read"}
 MAX_DOCUMENT_BYTES = int(float(os.environ.get("MAX_DOCUMENT_MB", "50")) * 2**20)
 MAX_PAGES = int(os.environ.get("MAX_PAGES_PER_REQUEST", "100"))
 MAX_QUEUED = int(os.environ.get("MAX_QUEUED_JOBS", "50"))
@@ -38,7 +39,10 @@ RESULT_TTL_S = float(os.environ.get("RESULT_TTL_HOURS", "24")) * 3600
 PAGE_CONCURRENCY = int(os.environ.get("MAX_NUM_SEQS", "8"))
 JOB_WORKERS = int(os.environ.get("JOB_WORKERS", "2"))
 
-engine = Engine(idle_seconds=float(os.environ.get("ENGINE_IDLE_HOURS", "24")) * 3600)
+IDLE_S = float(os.environ.get("ENGINE_IDLE_HOURS", "24")) * 3600
+engines = {k: Engine(CATALOG[k], IDLE_S) for k in ENABLED}          # one vLLM process per enabled model
+postprocessors = {k: load_postprocessing(CATALOG[k]) for k in ENABLED}
+STARTED = None  # set at startup; reported as the models' createdDateTime
 
 
 def _now() -> str:
@@ -49,6 +53,8 @@ def _now() -> str:
 class Job:
     id: str
     model_id: str
+    backend: str        # catalog key of the model doing the work
+    layout: bool
     api_version: str
     data: bytes | None
     pages: str | None
@@ -70,23 +76,25 @@ def azure_error(status: int, code: str, message: str, headers: dict | None = Non
     return JSONResponse({"error": {"code": code, "message": message}}, status_code=status, headers=headers)
 
 
-def busy() -> bool:
-    return any(j.status in ("notStarted", "running") for j in jobs.values())
+def busy(backend: str | None = None) -> bool:
+    return any(j.status in ("notStarted", "running") and backend in (None, j.backend) for j in jobs.values())
 
 
 async def run_job(job: Job, client: httpx.AsyncClient, sem: asyncio.Semaphore) -> None:
     job.status, job.updated = "running", _now()
     try:
         pages = await asyncio.to_thread(load_pages, job.data, job.pages, MAX_PAGES)
+        engine = engines[job.backend]
         await engine.ensure_running()  # after 24 h idle this is where a request waits for the restart
+        spec, pp = CATALOG[job.backend], postprocessors[job.backend]
 
         async def one(page):
             async with sem:
                 engine.touch()
-                return page, await parse_page(client, page, job.prompt)
+                return page, await parse_page(client, page, spec, pp, job.prompt)
 
         parsed = await asyncio.gather(*(one(p) for p in pages))
-        job.result = build_analyze_result(list(parsed), job.model_id, job.api_version, job.content_format)
+        job.result = build_analyze_result(list(parsed), job.model_id, job.api_version, job.content_format, job.layout)
         job.status = "succeeded"
     except DocumentError as e:
         job.status, job.error = "failed", {"code": "InvalidContent", "message": str(e)}
@@ -96,7 +104,7 @@ async def run_job(job: Job, client: httpx.AsyncClient, sem: asyncio.Semaphore) -
     finally:
         job.data = None
         job.updated, job.finished_at = _now(), time.time()
-        engine.touch()
+        engines[job.backend].touch()
 
 
 async def worker(client: httpx.AsyncClient, sem: asyncio.Semaphore) -> None:
@@ -119,20 +127,24 @@ async def lifespan(_app: FastAPI):
     client = httpx.AsyncClient(limits=httpx.Limits(max_connections=PAGE_CONCURRENCY * 2))
     sem = asyncio.Semaphore(PAGE_CONCURRENCY)
     tasks = [asyncio.create_task(worker(client, sem)) for _ in range(JOB_WORKERS)]
-    tasks += [asyncio.create_task(engine.idle_loop(busy)), asyncio.create_task(expire_results())]
+    global STARTED
+    STARTED = _now()
+    tasks += [asyncio.create_task(e.idle_loop(lambda k=k: busy(k))) for k, e in engines.items()]
+    tasks.append(asyncio.create_task(expire_results()))
     if os.environ.get("ENGINE_START_ON_BOOT", "true").lower() == "true":
-        async def warm():
+        async def warm(e):
             try:
-                await engine.ensure_running()
-            except Exception as e:
-                log(f"engine warm-up failed: {e!r}")
-        tasks.append(asyncio.create_task(warm()))
-    log(f"ready: models {sorted(MODELS)}, engine stops after {engine.idle_seconds / 3600:g} idle h, "
+                await e.ensure_running()
+            except Exception as ex:
+                log(f"engine {e.spec.key} warm-up failed: {ex!r}")
+        tasks += [asyncio.create_task(warm(e)) for e in engines.values()]
+    log(f"ready: model IDs {sorted(MODEL_IDS)} (default {DEFAULT}); models stop after {IDLE_S / 3600:g} idle h, "
         f"results kept {RESULT_TTL_S / 3600:g} h")
     yield
     for t in tasks:
         t.cancel()
-    await engine.stop()
+    for e in engines.values():
+        await e.stop()
     await client.aclose()
 
 
@@ -147,8 +159,9 @@ def _base_url(request: Request) -> str:
 
 @app.post("/documentintelligence/documentModels/{model_id}:analyze")
 async def analyze(model_id: str, request: Request):
-    if model_id not in MODELS:
-        return azure_error(404, "ModelNotFound", f"Model '{model_id}' not found. Available: {', '.join(sorted(MODELS))}.")
+    if model_id not in MODEL_IDS:
+        return azure_error(404, "ModelNotFound", f"Model '{model_id}' not found. Available: {', '.join(sorted(MODEL_IDS))}.")
+    backend, layout = MODEL_IDS[model_id]
     q = request.query_params
     api_version = q.get("api-version") or API_VERSION
     fmt = (q.get("outputContentFormat") or "text").lower()
@@ -180,14 +193,14 @@ async def analyze(model_id: str, request: Request):
     if sum(1 for j in jobs.values() if j.status in ("notStarted", "running")) >= MAX_QUEUED:
         return azure_error(429, "TooManyRequests", "Too many documents in progress; retry later.", {"Retry-After": "10"})
     features = q.get("features", "")
-    job = Job(str(uuid.uuid4()), model_id, api_version, data, q.get("pages"), fmt,
+    job = Job(str(uuid.uuid4()), model_id, backend, layout, api_version, data, q.get("pages"), fmt,
               "text_in_pic" if "ocrHighResolution" in features or q.get("textInFigures") == "true" else "default")
     jobs[job.id] = job
-    engine.touch()
+    engines[backend].touch()
     await queue.put(job.id)
     location = (f"{_base_url(request)}/documentintelligence/documentModels/{model_id}/analyzeResults/{job.id}"
                 f"?api-version={api_version}")
-    retry = "2" if engine.state == "running" else "15"  # cold model: restarting
+    retry = "2" if engines[backend].state == "running" else "15"  # cold model: restarting
     return Response(status_code=202, headers={"Operation-Location": location, "Retry-After": retry,
                                               "apim-request-id": job.id})
 
@@ -203,13 +216,37 @@ async def get_result(model_id: str, result_id: str):
         body["analyzeResult"] = job.result
     elif job.status == "failed":
         body["error"] = job.error
-    headers = {} if job.status in ("succeeded", "failed") else {"Retry-After": "2" if engine.state == "running" else "15"}
+    headers = {} if job.status in ("succeeded", "failed") else {"Retry-After": "2" if engines[job.backend].state == "running" else "15"}
     return JSONResponse(body, headers=headers)
+
+
+def model_info(model_id: str) -> dict:
+    backend, layout = MODEL_IDS[model_id]
+    spec = CATALOG[backend]
+    kind = "layout" if layout else "read (text only)"
+    return {"modelId": model_id, "apiVersion": API_VERSION, "createdDateTime": STARTED,
+            "description": f"{kind} via {spec.description}" + (" Default model." if model_id.startswith("prebuilt-") else ""),
+            "tags": {"backend": backend, "huggingFaceModel": spec.hf_id, "revision": spec.revision[:12],
+                     "state": engines[backend].state}}
+
+
+@app.get("/documentintelligence/documentModels")
+async def list_models():
+    """Azure 'List Models': what clients can pass as modelId."""
+    return {"value": [model_info(m) for m in sorted(MODEL_IDS)], "nextLink": None}
+
+
+@app.get("/documentintelligence/documentModels/{model_id}")
+async def get_model(model_id: str):
+    if model_id not in MODEL_IDS:
+        return azure_error(404, "ModelNotFound", f"Model '{model_id}' not found.")
+    return model_info(model_id)
 
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "engine": engine.status(),
+    return {"status": "ok", "default_model": DEFAULT, "engine": engines[DEFAULT].status(),
+            "engines": {k: e.status() for k, e in engines.items()},
             "jobs": {s: sum(1 for j in jobs.values() if j.status == s) for s in ("notStarted", "running", "succeeded", "failed")}}
 
 

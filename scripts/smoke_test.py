@@ -90,6 +90,9 @@ def main():
                          ("GET", "/documentintelligence/info"), ("GET", "/docs")]:
         code, _, _ = c.call(method, path, {} if method == "POST" else None)
         check(f"{method} {path} blocked", code == 404, f"HTTP {code} with a valid key")
+    code, _, body = c.call("GET", f"/documentintelligence/documentModels?{API}")
+    ids = sorted(m["modelId"] for m in (body or {}).get("value", []))
+    check("List Models", code == 200 and {"prebuilt-layout", "prebuilt-read"} <= set(ids), ", ".join(ids))
     code, _, body = c.call("POST", f"/documentintelligence/documentModels/prebuilt-invoice:analyze?{API}", {"base64Source": "AA=="})
     check("unknown model -> 404 ModelNotFound", code == 404 and body["error"]["code"] == "ModelNotFound")
     code, _, body = c.call("POST", analyze, {"urlSource": "http://169.254.169.254/latest/meta-data"})

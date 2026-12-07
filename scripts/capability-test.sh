@@ -3,13 +3,15 @@
 # through Microsoft's Azure Document Intelligence SDK, against this service. Results go to results/capabilities/.
 #   scripts/capability-test.sh                     # local endpoint
 #   scripts/capability-test.sh https://<node>.<tailnet>.ts.net:8443
+#   scripts/capability-test.sh "" nemotron-parse-3.5   # a specific model (default: prebuilt-layout)
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 load_env
 endpoint="${1:-$(local_base_url)}"
+model="${2:-prebuilt-layout}"
 venv="$REPO_ROOT/.venv-tests"
 fixtures="$REPO_ROOT/results/fixtures"
-out="$REPO_ROOT/results/capabilities/$(date +%Y%m%d-%H%M%S)"
+out="$REPO_ROOT/results/capabilities/$(date +%Y%m%d-%H%M%S)-$model"
 
 if [[ ! -x "$venv/bin/python" ]]; then
   log "creating $venv"
@@ -35,5 +37,5 @@ fetch "https://raw.githubusercontent.com/google/fonts/82823f5bc3fb17ba48b58c0b66
 
 DOCPARSE_KEY="$("$REPO_ROOT/scripts/keys.sh" show ops)" || die "no 'ops' client key; run scripts/up.sh first"
 export DOCPARSE_KEY
-log "running capability tests against $endpoint"
-"$venv/bin/python" "$REPO_ROOT/tests/capability_test.py" --endpoint "$endpoint" --fixtures "$fixtures" --out "$out"
+log "running capability tests against $endpoint, model $model"
+"$venv/bin/python" "$REPO_ROOT/tests/capability_test.py" --endpoint "$endpoint" --fixtures "$fixtures" --out "$out" --model "$model"

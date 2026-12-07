@@ -32,7 +32,8 @@ location = /health {
 
 # The only API surface: Azure Document Intelligence v4.0 analyze + get-result. Everything else is 404.
 # Quoted: the regex contains braces, which nginx would otherwise read as a block.
-location ~ "^/documentintelligence/documentModels/[A-Za-z0-9][A-Za-z0-9._~-]{1,63}(:analyze|/analyzeResults/[0-9a-fA-F-]{36})$" {
+# Routes: List Models, Get Model, Analyze, Get Analyze Result (Document Intelligence v4.0).
+location ~ "^/documentintelligence/documentModels(/[A-Za-z0-9][A-Za-z0-9._~-]{1,63}(:analyze|/analyzeResults/[0-9a-fA-F-]{36})?)?$" {
     limit_except GET POST { deny all; }
     limit_req zone=np_per_ip burst=40 nodelay;
     limit_req zone=np_per_key burst=${PROXY_BURST_PER_KEY} nodelay;

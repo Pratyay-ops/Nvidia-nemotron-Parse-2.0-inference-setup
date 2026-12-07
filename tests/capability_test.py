@@ -106,13 +106,14 @@ def write_block(d, xy, text, f, width_px, gap=8):
 
 
 class Runner:
-    def __init__(self, endpoint, key, out: Path):
+    def __init__(self, endpoint, key, out: Path, model="prebuilt-layout"):
         self.client = DocumentIntelligenceClient(endpoint, AzureKeyCredential(key))
         self.out = out
+        self.model = model
 
-    def analyze(self, data: bytes, model="prebuilt-layout", fmt="markdown", features=None):
+    def analyze(self, data: bytes, fmt="markdown", features=None):
         t = time.time()
-        poller = self.client.begin_analyze_document(model, AnalyzeDocumentRequest(bytes_source=data),
+        poller = self.client.begin_analyze_document(self.model, AnalyzeDocumentRequest(bytes_source=data),
                                                     output_content_format=fmt, features=features or None,
                                                     polling_interval=1)
         result = poller.result()
@@ -280,7 +281,7 @@ def test_handwriting(r: Runner, fixtures: Path):
                                     "expected": gt, "got": pred[:160], "seconds": round(secs, 1)}
     form = (fixtures / "printed_handwritten.pdf").read_bytes()
     t = time.time()
-    poller = r.client.begin_analyze_document("prebuilt-layout", AnalyzeDocumentRequest(bytes_source=form),
+    poller = r.client.begin_analyze_document(r.model, AnalyzeDocumentRequest(bytes_source=form),
                                              pages="1", polling_interval=1)
     res = poller.result()
     (r.out / "5_handwriting_mixed_form.result.json").write_text(json.dumps(res.as_dict(), indent=1))
@@ -345,10 +346,11 @@ def main():
     ap.add_argument("--endpoint", required=True)
     ap.add_argument("--fixtures", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--model", default="prebuilt-layout", help="Azure modelId, e.g. nemotron-parse-3.5")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    r = Runner(a.endpoint, os.environ["DOCPARSE_KEY"], a.out)
-    report = {"endpoint": a.endpoint, "date": time.strftime("%Y-%m-%dT%H:%M:%S"), "results": {}}
+    r = Runner(a.endpoint, os.environ["DOCPARSE_KEY"], a.out, a.model)
+    report = {"endpoint": a.endpoint, "model": a.model, "date": time.strftime("%Y-%m-%dT%H:%M:%S"), "results": {}}
     for name, fn in [("ocr", test_ocr), ("layout", test_layout), ("table", test_table), ("chart", test_chart),
                      ("handwriting", lambda r: test_handwriting(r, a.fixtures)), ("spatial_grounding", test_grounding),
                      ("reading_order", test_reading_order)]:

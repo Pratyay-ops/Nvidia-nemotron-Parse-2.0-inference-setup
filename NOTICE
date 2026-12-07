@@ -9,6 +9,9 @@ downloaded or pulled separately and remain under their own terms:
 - NVIDIA Nemotron Parse 2.0 (huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0): model weights and configuration
   under the OpenMDW License 1.1; tokenizer under CC-BY-4.0. At runtime the service imports NVIDIA's
   postprocessing.py and latex2html.py from the downloaded model snapshot; they are not copied into this repository.
+- NVIDIA Nemotron 3.5 Parse (huggingface.co/nvidia/Nemotron-3.5-Parse), including its DFlash2 drafter and the
+  nemotron_parse post-processing package: OpenMDW License 1.1 (see that repository's notices). Imported at runtime
+  from the downloaded snapshot; not copied into this repository.
 - vLLM container image (vllm/vllm-openai): Apache-2.0.
 - nginx container image: BSD-2-Clause.
 - Python packages added to the service image: pypdfium2 (Apache-2.0 or BSD-3-Clause; bundles PDFium, BSD-3-Clause)

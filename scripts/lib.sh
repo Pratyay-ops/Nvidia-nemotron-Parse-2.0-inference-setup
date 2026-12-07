@@ -39,6 +39,17 @@ local_base_url() {
   printf 'http://%s:%s' "$host" "${PORT:-8000}"
 }
 
-snapshot_dir() {
-  printf '%s/hub/models--%s/snapshots/%s' "$HF_HOME_DIR" "${MODEL_ID//\//--}" "$MODEL_REVISION"
+# Catalog key -> "hf_id revision" (keep in sync with docker/app/models.py).
+model_ref() {
+  case "$1" in
+    nemotron-parse-2.0) echo "nvidia/NVIDIA-Nemotron-Parse-2.0 $MODEL_REVISION_2_0" ;;
+    nemotron-parse-3.5) echo "nvidia/Nemotron-3.5-Parse $MODEL_REVISION_3_5" ;;
+    *) die "unknown model '$1' in PARSE_MODELS" ;;
+  esac
+}
+enabled_models() { tr ',' '\n' <<<"${PARSE_MODELS:-nemotron-parse-2.0}" | sed 's/ //g' | grep .; }
+snapshot_dir() {  # catalog key
+  local id rev
+  read -r id rev <<<"$(model_ref "$1")"
+  printf '%s/hub/models--%s/snapshots/%s' "$HF_HOME_DIR" "${id//\//--}" "$rev"
 }

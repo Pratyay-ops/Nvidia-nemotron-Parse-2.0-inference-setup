@@ -81,9 +81,9 @@ class _Content:
 
 
 def build_analyze_result(pages: list[tuple[Page, list[Element]]], model_id: str, api_version: str,
-                         content_format: str) -> dict:
-    markdown = content_format == "markdown" and model_id == "prebuilt-layout"
-    layout = model_id == "prebuilt-layout"
+                         content_format: str, layout: bool = True) -> dict:
+    """layout=True: prebuilt-layout semantics (roles, tables, figures); False: prebuilt-read (text only)."""
+    markdown = content_format == "markdown" and layout
     content = _Content()
     out_pages, paragraphs, tables, figures = [], [], [], []
 

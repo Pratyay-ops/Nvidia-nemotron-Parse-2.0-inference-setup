@@ -14,30 +14,34 @@ import time
 import httpx
 
 from .log import log
+from .models import ModelSpec
 
-VLLM_PORT = int(os.environ.get("VLLM_PORT", "8100"))
-BASE_URL = f"http://127.0.0.1:{VLLM_PORT}"
 STARTUP_TIMEOUT_S = float(os.environ.get("ENGINE_STARTUP_TIMEOUT_S", "900"))
 
 
-def vllm_command() -> list[str]:
+def vllm_command(spec: ModelSpec) -> list[str]:
     return [
-        "vllm", "serve", os.environ["MODEL_ID"],
-        "--revision", os.environ["MODEL_REVISION"],
-        "--served-model-name", os.environ.get("SERVED_MODEL_NAME", "nemotron-parse-2.0"),
+        "vllm", "serve", spec.hf_id,
+        "--revision", spec.revision,
+        "--served-model-name", spec.key,
         "--trust-remote-code",
         "--dtype", "bfloat16",
         "--host", "127.0.0.1",
-        "--port", str(VLLM_PORT),
+        "--port", str(spec.port),
         "--max-num-seqs", os.environ.get("MAX_NUM_SEQS", "8"),
         "--limit-mm-per-prompt", json.dumps({"image": 1}),
         "--gpu-memory-utilization", os.environ.get("GPU_MEMORY_UTILIZATION", "0.10"),
+        *spec.vllm_args,
         *os.environ.get("VLLM_EXTRA_ARGS", "").split(),
     ]
 
 
 class Engine:
-    def __init__(self, idle_seconds: float):
+    """One model's vLLM process: started on demand, stopped after idle_seconds without work."""
+
+    def __init__(self, spec: ModelSpec, idle_seconds: float):
+        self.spec = spec
+        self.base_url = f"http://127.0.0.1:{spec.port}"
         self.idle_seconds = idle_seconds
         self.proc: asyncio.subprocess.Process | None = None
         self.state = "stopped"  # stopped | starting | running | stopping
@@ -58,7 +62,7 @@ class Engine:
             return False
         try:
             async with httpx.AsyncClient(timeout=3) as c:
-                return (await c.get(BASE_URL + "/health")).status_code == 200
+                return (await c.get(self.base_url + "/health")).status_code == 200
         except httpx.HTTPError:
             return False
 
@@ -78,9 +82,9 @@ class Engine:
         self.state = "starting"
         self.starts += 1
         self.started_at = time.time()
-        log(f"engine: starting vLLM (start #{self.starts})")
+        log(f"engine {self.spec.key}: starting vLLM (start #{self.starts})")
         # Inherit stdout/stderr so vLLM's logs land in `docker logs`.
-        self.proc = await asyncio.create_subprocess_exec(*vllm_command(), start_new_session=True)
+        self.proc = await asyncio.create_subprocess_exec(*vllm_command(self.spec), start_new_session=True)
 
     async def _wait_healthy(self) -> None:
         deadline = time.monotonic() + STARTUP_TIMEOUT_S
@@ -92,7 +96,7 @@ class Engine:
                 self.last_startup_s = round(time.time() - (self.started_at or time.time()), 1)
                 self.state = "running"
                 self.touch()
-                log(f"engine: ready after {self.last_startup_s} s")
+                log(f"engine {self.spec.key}: ready after {self.last_startup_s} s")
                 return
             await asyncio.sleep(1)
         await self._stop_locked()
@@ -107,7 +111,7 @@ class Engine:
             self.state = "stopped"
             return
         self.state = "stopping"
-        log("engine: stopping vLLM")
+        log(f"engine {self.spec.key}: stopping vLLM")
         os.killpg(self.proc.pid, signal.SIGTERM)
         try:
             await asyncio.wait_for(self.proc.wait(), timeout=60)
@@ -115,7 +119,7 @@ class Engine:
             os.killpg(self.proc.pid, signal.SIGKILL)
             await self.proc.wait()
         self.state = "stopped"
-        log("engine: stopped; model unloaded")
+        log(f"engine {self.spec.key}: stopped; model unloaded")
 
     async def idle_loop(self, busy) -> None:
         """Stop vLLM once idle_seconds pass with no jobs. busy() -> True while any job is queued or running."""
@@ -125,7 +129,7 @@ class Engine:
                 self.touch()
                 continue
             if self.state == "running" and time.time() - self.last_activity >= self.idle_seconds:
-                log(f"engine: idle {(time.time() - self.last_activity) / 3600:.1f} h; shutting down")
+                log(f"engine {self.spec.key}: idle {(time.time() - self.last_activity) / 3600:.1f} h; shutting down")
                 await self.stop()
 
     def status(self) -> dict:

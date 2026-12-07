@@ -1,5 +1,11 @@
 # Capability tests
 
+**Both models.** The table below is Nemotron Parse 2.0. The same suite on Nemotron 3.5 Parse
+(`scripts/capability-test.sh "" nemotron-parse-3.5`, revision `b2df0e5f`, DFlash2 32 tokens) gave the same results
+except: real whiteboard handwriting **0.981** (it added a space before "!"), spatial grounding mean IoU **0.697**
+(min 0.542) with a **lower centre error, 2.6 px** (vs 4.1 px). 3.5 reports boxes in content-normalized coordinates,
+which the service maps with 3.5's own post-processing.
+
 Run on 2026-12-07 with `scripts/capability-test.sh`, through **Microsoft's `azure-ai-documentintelligence` 1.0.2 SDK**,
 against the public endpoint (Tailscale Funnel → nginx → service), model `prebuilt-layout`, markdown output.
 Nemotron Parse 2.0 at revision `4e021c03`, greedy decoding. A second run against the local endpoint gave identical
