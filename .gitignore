@@ -1,0 +1,15 @@
+# Local config and secrets
+.env
+*.key
+api-key
+
+# Benchmark output and local logs
+results/
+*.log
+logs.txt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.venv-tests/

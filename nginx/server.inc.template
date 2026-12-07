@@ -1,0 +1,96 @@
+# Shared body of both server blocks in default.conf.template (rendered to conf.d/server.inc, which nginx does
+# not load on its own). Edit rules here once; both listeners get them.
+
+server_tokens off;
+proxy_connect_timeout 3s;  # fail fast (JSON 503) when the service is down
+access_log /dev/stdout docparse;
+
+client_max_body_size ${PROXY_MAX_BODY};
+client_header_timeout 15s;
+client_body_timeout 120s;   # large PDFs
+keepalive_timeout 75s;
+
+limit_req_status 429;
+limit_conn_status 429;
+limit_req_log_level warn;
+limit_conn_log_level warn;
+limit_req zone=np_per_ip burst=40 nodelay;
+
+default_type application/json;
+add_header apim-request-id $request_id always;
+# Azure-style JSON errors, so Azure SDKs and gateways can parse every failure.
+error_page 401 = @unauthorized;
+error_page 403 = @method_not_allowed;
+error_page 413 = @too_large;
+error_page 429 = @rate_limited;
+error_page 500 502 503 504 = @service_down;
+
+location = /health {
+    access_log off;
+    proxy_pass http://np_docparse/health;
+}
+
+# The only API surface: Azure Document Intelligence v4.0 analyze + get-result. Everything else is 404.
+# Quoted: the regex contains braces, which nginx would otherwise read as a block.
+location ~ "^/documentintelligence/documentModels/[A-Za-z0-9][A-Za-z0-9._~-]{1,63}(:analyze|/analyzeResults/[0-9a-fA-F-]{36})$" {
+    limit_except GET POST { deny all; }
+    limit_req zone=np_per_ip burst=40 nodelay;
+    limit_req zone=np_per_key burst=${PROXY_BURST_PER_KEY} nodelay;
+    limit_conn np_conn_per_key ${PROXY_MAX_CONCURRENT_PER_KEY};
+    # Access phase runs after the limits above, so failed key guesses are rate limited too.
+    auth_request /_np_auth;
+
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    # The service builds Operation-Location URLs from these, so they must be what the client used.
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Forwarded-Proto $np_proto;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Request-Id $request_id;
+    proxy_set_header X-Docparse-Client $np_client;
+    # Keys stop here; the service never sees them.
+    proxy_set_header Authorization "";
+    proxy_set_header Ocp-Apim-Subscription-Key "";
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
+    proxy_pass http://np_docparse$uri$is_args$args;
+}
+
+location = /_np_auth {
+    internal;
+    if ($np_client = "") {
+        return 401;
+    }
+    return 204;
+}
+
+location @unauthorized {
+    add_header WWW-Authenticate 'Bearer realm="docparse"' always;
+    add_header apim-request-id $request_id always;
+    return 401 '{"error":{"code":"401","message":"Access denied due to invalid subscription key or wrong API endpoint. Send a valid key in the Ocp-Apim-Subscription-Key header."}}\n';
+}
+
+location @rate_limited {
+    add_header Retry-After 1 always;
+    add_header apim-request-id $request_id always;
+    return 429 '{"error":{"code":"429","message":"Rate limit exceeded for this key. Retry after the time in Retry-After."}}\n';
+}
+
+location @method_not_allowed {
+    return 405 '{"error":{"code":"MethodNotAllowed","message":"Method not allowed for this route."}}\n';
+}
+
+location @too_large {
+    return 413 '{"error":{"code":"ContentTooLarge","message":"Document is larger than this deployment accepts."}}\n';
+}
+
+location @service_down {
+    add_header Retry-After 15 always;
+    add_header apim-request-id $request_id always;
+    return 503 '{"error":{"code":"ServiceUnavailable","message":"The document service is starting or unavailable."}}\n';
+}
+
+location / {
+    return 404 '{"error":{"code":"404","message":"Resource not found."}}\n';
+}

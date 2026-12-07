@@ -1,0 +1,22 @@
+Nvidia-nemotron-Parse-2.0-inference-setup
+Copyright 2026 Pratyay-ops
+
+The code and documentation in this repository are licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository does not contain, and its license does not cover, the third-party components below. They are
+downloaded or pulled separately and remain under their own terms:
+
+- NVIDIA Nemotron Parse 2.0 (huggingface.co/nvidia/NVIDIA-Nemotron-Parse-2.0): model weights and configuration
+  under the OpenMDW License 1.1; tokenizer under CC-BY-4.0. At runtime the service imports NVIDIA's
+  postprocessing.py and latex2html.py from the downloaded model snapshot; they are not copied into this repository.
+- vLLM container image (vllm/vllm-openai): Apache-2.0.
+- nginx container image: BSD-2-Clause.
+- Python packages added to the service image: pypdfium2 (Apache-2.0 or BSD-3-Clause; bundles PDFium, BSD-3-Clause)
+  and beautifulsoup4 (MIT).
+- Test-only dependencies: azure-ai-documentintelligence (MIT), Pillow (MIT-CMU), matplotlib (Matplotlib License).
+- Test documents fetched by scripts/capability-test.sh: Azure-Samples/cognitive-services-sample-data-files (MIT) and
+  the Caveat font from google/fonts (SIL Open Font License 1.1).
+
+"Azure" and "Azure AI Document Intelligence" are trademarks of Microsoft. "NVIDIA" and "Nemotron" are trademarks of
+NVIDIA. This project is not affiliated with or endorsed by Microsoft or NVIDIA; its Azure-compatible API exists for
+interoperability with existing Azure Document Intelligence clients.

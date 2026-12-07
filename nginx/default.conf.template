@@ -1,0 +1,52 @@
+# Public entry point for the document-intelligence API: per-client keys, Azure-path allowlist, rate limits.
+# Rendered at container start by the nginx image's envsubst step; only ${PROXY_*} variables are replaced.
+# Client keys: SECRETS_DIR/nginx/clients.map (managed by scripts/keys.sh, never committed).
+
+# Must come before the first map: keys are 74 bytes ("sk-nparse-" + 64 hex), longer than the default 64-byte
+# bucket, and nginx fixes the bucket size at the first map.
+map_hash_bucket_size 128;
+
+# Clients send their key the Azure way (Ocp-Apim-Subscription-Key, as the Azure SDKs do) or as a Bearer token.
+map $http_authorization $np_bearer {
+    default "";
+    "~*^Bearer\s+(?<token>\S+)$" $token;
+}
+map "$np_bearer$http_ocp_apim_subscription_key" $np_client {
+    default "";
+    include /etc/nginx/docparse/clients.map;
+}
+
+limit_req_zone  $binary_remote_addr zone=np_per_ip:10m      rate=${PROXY_RATE_PER_IP};
+limit_req_zone  $np_client          zone=np_per_key:10m     rate=${PROXY_RATE_PER_KEY};
+limit_conn_zone $np_client          zone=np_conn_per_key:10m;
+
+# Never log keys or document bodies; the client name is enough to attribute traffic.
+log_format docparse '$remote_addr client=$np_client [$time_iso8601] "$request_method $uri" '
+                    '$status $body_bytes_sent req=$request_length rt=$request_time rid=$request_id';
+
+resolver 127.0.0.11 valid=10s ipv6=off;  # follow the docparse container if it's recreated
+
+upstream np_docparse {
+    zone np_docparse 64k;
+    server docparse:8080 resolve;
+    keepalive 32;
+}
+
+# Published listener (BIND_ADDRESS:PORT). X-Forwarded-For from clients is ignored here.
+server {
+    listen 8080;
+    set $np_proto $scheme;
+    include /etc/nginx/conf.d/server.inc;
+}
+
+# Tailscale Funnel ingress, published only on 127.0.0.1:FUNNEL_PORT for the host's tailscaled (always HTTPS).
+# It trusts X-Forwarded-For for the real caller's IP. A local user on this box could set that header here,
+# but would still need a valid key.
+server {
+    listen 8081;
+    set $np_proto https;
+    set_real_ip_from 0.0.0.0/0;
+    set_real_ip_from ::/0;
+    real_ip_header X-Forwarded-For;
+    include /etc/nginx/conf.d/server.inc;
+}

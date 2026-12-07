@@ -1,0 +1,100 @@
+# NVIDIA Nemotron Parse 2.0 as an Azure AI Document Intelligence-compatible API on one GB10 (DGX Spark class).
+# All tunables live in .env (copy .env.example). Start with scripts/up.sh, which builds, creates secrets and waits.
+#
+#   client ──▶ proxy :PORT (keys, Azure-path allowlist, limits) ──backend net──▶ docparse :8080
+#                                                                   ├─ Azure-style API (always up)
+#                                                                   └─ vLLM + Nemotron Parse (started on demand,
+#                                                                      stopped after ENGINE_IDLE_HOURS idle)
+# docparse publishes no port and sits only on an internal network with no route out: it can't be reached from
+# the LAN and can't fetch URLs (urlSource is refused for the same reason).
+name: nemotron-parse
+
+services:
+  docparse:
+    build:
+      context: ./docker
+      args:
+        VLLM_IMAGE: ${VLLM_IMAGE:?set VLLM_IMAGE in .env}
+    image: nemotron-parse-docparse:local
+    container_name: nemotron-docparse
+    restart: unless-stopped
+    init: true          # reaps the vLLM child if it ever orphans
+    gpus: all
+    ipc: host
+    shm_size: 8gb
+    ulimits:
+      memlock: -1
+    networks: [backend]
+    environment:
+      HF_HOME: /hf
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HF_MODULES_CACHE: /tmp/hf_modules   # remote-code modules (the HF cache itself is read-only)
+      VLLM_CACHE_ROOT: /vllm-cache
+      VLLM_NO_USAGE_STATS: "1"
+      DO_NOT_TRACK: "1"
+      MODEL_ID: ${MODEL_ID:-nvidia/NVIDIA-Nemotron-Parse-2.0}
+      MODEL_REVISION: ${MODEL_REVISION:?set MODEL_REVISION in .env}
+      SERVED_MODEL_NAME: nemotron-parse-2.0
+      GPU_MEMORY_UTILIZATION: ${GPU_MEMORY_UTILIZATION:-0.10}
+      MAX_NUM_SEQS: ${MAX_NUM_SEQS:-8}
+      ENGINE_IDLE_HOURS: ${ENGINE_IDLE_HOURS:-24}
+      ENGINE_START_ON_BOOT: ${ENGINE_START_ON_BOOT:-true}
+      RESULT_TTL_HOURS: ${RESULT_TTL_HOURS:-24}
+      MAX_DOCUMENT_MB: ${MAX_DOCUMENT_MB:-50}
+      MAX_PAGES_PER_REQUEST: ${MAX_PAGES_PER_REQUEST:-100}
+      MAX_QUEUED_JOBS: ${MAX_QUEUED_JOBS:-50}
+      JOB_WORKERS: ${JOB_WORKERS:-2}
+      VLLM_EXTRA_ARGS: ${VLLM_EXTRA_ARGS:-}
+    volumes:
+      - ${HF_HOME_DIR:?set HF_HOME_DIR in .env}:/hf:ro
+      - ${VLLM_CACHE_DIR:?set VLLM_CACHE_DIR in .env}:/vllm-cache
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  proxy:
+    image: ${PROXY_IMAGE:?set PROXY_IMAGE in .env}
+    container_name: nemotron-proxy
+    restart: unless-stopped
+    depends_on: [docparse]
+    networks: [frontend, backend]
+    ports:
+      # Docker-published ports bypass ufw. BIND_ADDRESS=127.0.0.1 keeps it local-only.
+      - "${BIND_ADDRESS:-127.0.0.1}:${PORT:-8010}:8080"
+      # Funnel ingress for the host's Tailscale (scripts/funnel.sh); trusts X-Forwarded-For. Localhost only.
+      - "127.0.0.1:${FUNNEL_PORT:-8011}:8081"
+    environment:
+      NGINX_ENVSUBST_FILTER: "^PROXY_"
+      PROXY_RATE_PER_KEY: ${PROXY_RATE_PER_KEY:-20r/s}
+      PROXY_BURST_PER_KEY: ${PROXY_BURST_PER_KEY:-40}
+      PROXY_MAX_CONCURRENT_PER_KEY: ${PROXY_MAX_CONCURRENT_PER_KEY:-32}
+      PROXY_RATE_PER_IP: ${PROXY_RATE_PER_IP:-30r/s}
+      PROXY_MAX_BODY: ${PROXY_MAX_BODY:-70m}   # base64 inflates documents by ~33% (MAX_DOCUMENT_MB=50)
+    volumes:
+      - ./nginx:/etc/nginx/templates:ro
+      # Directory mount (not single files) so key changes from scripts/keys.sh are seen on reload.
+      - ${SECRETS_DIR:?set SECRETS_DIR in .env}/nginx:/etc/nginx/docparse:ro
+    read_only: true
+    tmpfs: [/var/cache/nginx, /var/run, /etc/nginx/conf.d, /tmp]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging: *logging
+
+networks:
+  frontend: {}
+  backend:
+    internal: true
